@@ -22,12 +22,19 @@ const L = buf.length;
 
 // Hash table sized from the input; distinct words are at most L/2, and the
 // table grows (rehashing from stored hashes) if the load would pass 1/2.
+// Sizing to roughly one slot per four input bytes (average word plus its
+// separator is longer than that in practice) keeps the load low enough
+// that linear probes stay short, and usually avoids a mid-scan rehash
+// entirely; the 2^20 cap bounds the table at 4 MiB for huge inputs,
+// where the distinct-word count saturates long before the input does.
 let cap = 1 << 14;
-while (cap < L / 8 && cap < 1 << 18) cap *= 2;
+while (cap < L / 4 && cap < 1 << 20) cap *= 2;
 let mask = cap - 1;
 let table = new Int32Array(cap); // entry index + 1, 0 = empty
 
-let ecap = 1 << 16;
+// Entry arrays start proportional to the table (load <= 1/2 means at most
+// cap/2 entries before the first rehash), so growEntries rarely runs.
+let ecap = Math.max(1 << 16, cap >> 1);
 let starts = new Int32Array(ecap); // span start in buf
 let lens = new Int32Array(ecap);
 let counts = new Int32Array(ecap);
@@ -65,10 +72,19 @@ for (let i = 0; i <= L; i++) {
     const len = i - st;
     let hh;
     if (len <= 11) {
-      hh = Math.imul((k | 0) ^ ((k / 65536) | 0), 2654435761);
+      // Mix both 32-bit halves of the packed key (k < 27^11 < 2^51):
+      // folding only a shifted copy left words sharing a suffix probing
+      // from nearby slots. The xor-shift avalanche spreads the result
+      // over the whole table mask.
+      hh = Math.imul((k % 4294967296) ^
+        Math.imul(Math.floor(k / 4294967296), 0x9e3779b1), 2654435761);
+      hh ^= hh >>> 15;
     } else {
       hh = 2166136261;
       for (let j = st; j < i; j++) hh = Math.imul(hh ^ buf[j], 16777619);
+      hh ^= hh >>> 13; // FNV low bits are weak; avalanche before masking
+      hh = Math.imul(hh, 0x5bd1e995);
+      hh ^= hh >>> 15;
     }
     let p = hh & mask;
     for (;;) {
